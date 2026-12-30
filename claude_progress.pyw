@@ -43,7 +43,7 @@ user32 = ctypes.WinDLL("user32")
 shcore = ctypes.WinDLL("shcore")
 dwmapi = ctypes.WinDLL("dwmapi")
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.OpenProcess.restype = kernel32.CreateMutexW.restype = wintypes.HANDLE
 kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.SetThreadExecutionState.restype = wintypes.DWORD
@@ -77,10 +77,18 @@ def monitors():
     return sorted(found, key=lambda m: not m.dwFlags & 1)
 
 
+def modified(path):
+    """When a file was last written, or 0 if it has just gone."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0
+
+
 def past_durations():
-    """Seconds each finished Claude turn took."""
+    """Seconds each finished turn took in the latest chats; reading every chat ever would delay the window."""
     out = []
-    for path in CLAUDE.glob("projects/*/*.jsonl"):
+    for path in sorted(CLAUDE.glob("projects/*/*.jsonl"), key=modified)[-30:]:
         try:
             with open(path, "rb") as f:
                 for line in f:
@@ -153,13 +161,7 @@ def last_activity(session_id):
     """When the session or one of its subagents last wrote anything."""
     files = [*CLAUDE.glob(f"projects/*/{session_id}.jsonl"),
              *CLAUDE.glob(f"projects/*/{session_id}/subagents/*.jsonl"), PROGRESS / session_id]
-    times = [0]
-    for path in files:
-        try:
-            times.append(path.stat().st_mtime)
-        except OSError:
-            pass
-    return max(times)
+    return max(map(modified, files))
 
 
 def interrupted(session_id, since):
@@ -192,9 +194,9 @@ def usage(now):
         limits = json.loads(USAGE.read_text(encoding="utf-8")).get("rate_limits") or {}
         found = [(name, limits[key]["used_percentage"], limits[key]["resets_at"])
                  for key, name in (("five_hour", "5-hour"), ("seven_day", "Weekly")) if limits.get(key)]
+        return [u for u in found if u[2] > now]
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return []
-    return [u for u in found if u[2] > now]
 
 
 def still_running(pid, proc_start):
@@ -215,13 +217,13 @@ def live_sessions():
             s = json.loads(path.read_text(encoding="utf-8"))
             if s["status"] and s["statusUpdatedAt"] and still_running(s["pid"], s["procStart"]):
                 out.append(s)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             pass  # being rewritten or removed right now; next tick reads it
     return sorted(out, key=started, reverse=True)
 
 
 def started(session):
-    return session.get("promptedAt", session["statusUpdatedAt"]) / 1000
+    return (session.get("promptedAt") or session["statusUpdatedAt"]) / 1000
 
 
 def keep_awake(on):
@@ -236,6 +238,22 @@ def eta(seconds):
     return f"{minutes} min" if minutes < 60 else f"{minutes // 60}h {minutes % 60:02}m"
 
 
+def log_error(*error):
+    ERRORS.write_text(f"{datetime.now():%Y-%m-%d %H:%M:%S}\n{''.join(traceback.format_exception(*error))}",
+                      encoding="utf-8")
+
+
+def only_copy():
+    """Whether no other window is open. One that is just closing gets two seconds to go."""
+    for _ in range(10):
+        handle = kernel32.CreateMutexW(None, False, "ClaudeProgressOverlay")
+        if ctypes.get_last_error() != 183:  # ERROR_ALREADY_EXISTS
+            return True  # Windows frees the handle when this program ends
+        kernel32.CloseHandle(handle)
+        time.sleep(0.2)
+    return False
+
+
 def animations_on():
     """The Windows setting Accessibility > Visual effects > Animation effects."""
     on = wintypes.BOOL(True)
@@ -248,6 +266,7 @@ class Tracker:
 
     def __init__(self):
         self.turns, self.done = {}, {}  # done: session id -> (session, seconds taken, stopped, hide at)
+        self.ended = {}  # session id -> prompt time of its last finished turn
         self.past, self.history = past_durations(), past_estimates()
 
     def update(self, sessions, now):
@@ -257,8 +276,11 @@ class Tracker:
             sid, status, turn = s["sessionId"], s["status"], self.turns.get(s["sessionId"])
             if status in ("busy", "shell", "waiting"):
                 self.done.pop(sid, None)
-                if not turn or turn["since"] != started(s):
-                    turn = self.turns[sid] = {"since": started(s), "busy_since": started(s), "status": status,
+                prompt = started(s)
+                if not turn or turn["prompt"] != prompt:
+                    # A finished background job starts a new turn but keeps the old prompt's time.
+                    since = s["statusUpdatedAt"] / 1000 if self.ended.get(sid) == prompt else prompt
+                    turn = self.turns[sid] = {"prompt": prompt, "since": since, "busy_since": since, "status": status,
                                               "waited": False, "quiet": False, "reports": {}}
             elif not turn:
                 continue
@@ -290,6 +312,7 @@ class Tracker:
     def finish(self, session, turn, now):
         sid = session["sessionId"]
         del self.turns[sid]
+        self.ended[sid] = turn["prompt"]
         stopped = interrupted(sid, turn["since"])
         took = now - turn["since"]
         self.done[sid] = session, took, stopped, now + DONE_SHOWN
@@ -304,8 +327,9 @@ class Tracker:
 
     def left(self, session, now):
         """(seconds left, what Claude is doing) for a session that is working."""
-        elapsed = max(0, now - started(session))
-        report = reported(session["sessionId"], started(session))
+        since = self.turns[session["sessionId"]]["since"]
+        elapsed = max(0, now - since)
+        report = reported(session["sessionId"], since)
         if not report:
             return time_left([(seconds, 1) for seconds in self.past], elapsed, least=30), "Rough guess from past chats"
         done, total, said, activity, written = report
@@ -335,7 +359,7 @@ class Row(NamedTuple):
 def make_row(session, tracker, now):
     """How a session that is working or waiting looks."""
     left, detail = tracker.left(session, now)
-    elapsed = max(0, now - started(session))
+    elapsed = max(0, now - tracker.turns[session["sessionId"]]["since"])
     progress = elapsed / (elapsed + left) if elapsed else 0
     if session["status"] == "waiting":
         return Row(session, progress, "Your turn", "", f"then {eta(left)}", "Waiting for your answer", AMBER, True)
@@ -395,8 +419,7 @@ class Overlay:
         self.root = root = tk.Tk()
         root.withdraw()
         root.title("Claude progress")
-        root.report_callback_exception = lambda *error: ERRORS.write_text(
-            f"{datetime.now():%Y-%m-%d %H:%M:%S}\n{''.join(traceback.format_exception(*error))}", encoding="utf-8")
+        root.report_callback_exception = log_error
         root.overrideredirect(True)
         root.attributes("-topmost", True, "-alpha", 0.97)
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0)
@@ -652,6 +675,11 @@ def test():
         assert t.update([{**s, "status": "idle"}], now + 121) is None  # announced once
         t.update([], now + 200)
         assert not t.done
+        again = {**s, "statusUpdatedAt": (now + 300) * 1000}  # resumed by a background job, same promptedAt
+        t.update([again], now + 300)
+        assert make_row(again, t, now + 310).detail == "Rough guess from past chats"
+        assert t.update([{**again, "status": "idle"}], now + 303) is None and round(t.done["x"][1]) == 3
+        assert len(t.history) == 1  # the old estimate is not counted twice
 
         t = Tracker()
         t.update([s], now)
@@ -680,8 +708,14 @@ def test():
         USAGE.write_text(json.dumps({"rate_limits": {"five_hour": {"used_percentage": 40, "resets_at": now + 9},
                                                      "seven_day": {"used_percentage": 9, "resets_at": now - 9}}}))
         assert usage(now) == [("5-hour", 40, now + 9)]
-        USAGE.write_text("{")
-        assert usage(now) == []
+        for bad in "{", '{"rate_limits": {"five_hour": {"used_percentage": 0, "resets_at": null}}}':
+            USAGE.write_text(bad)
+            assert usage(now) == []
+        (CLAUDE / "sessions").mkdir()
+        (CLAUDE / "sessions/1.json").write_text(json.dumps({"status": "busy", "statusUpdatedAt": 1,
+                                                            "pid": os.getpid(), "procStart": None}))
+        assert live_sessions() == []
+        assert started({"promptedAt": None, "statusUpdatedAt": 5000}) == 5
     print("ok")
 
 
@@ -689,9 +723,8 @@ if __name__ == "__main__":
     shcore.SetProcessDpiAwareness(2)  # real pixels on every monitor
     if "--test" in sys.argv:
         test()
-    else:
-        mutex = kernel32.CreateMutexW(None, False, "ClaudeProgressOverlay")
-        if ctypes.get_last_error() != 183:  # ERROR_ALREADY_EXISTS: one window is enough
+    elif only_copy():
+        try:
             PROGRESS.mkdir(exist_ok=True)
             for old in PROGRESS.iterdir():
                 if old.stat().st_mtime < time.time() - 7 * 86400:
@@ -699,3 +732,6 @@ if __name__ == "__main__":
             overlay = Overlay()
             overlay.tick()
             overlay.root.mainloop()
+        except Exception:
+            log_error(*sys.exc_info())  # pythonw has no console to show it on
+            raise
