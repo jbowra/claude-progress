@@ -1,0 +1,6 @@
+# Personal data and state the program writes
+estimates.txt
+monitor.txt
+errors.txt
+*.bak
+__pycache__/
