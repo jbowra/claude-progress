@@ -19,8 +19,6 @@ It opens when you send a prompt and closes itself when Claude is idle.
 
 ## What it shows
 
-<img align="right" width="340" src="docs/states.png" alt="The window with six sessions: working, in the background, waiting for you, stuck, stopped and done">
-
 | Row | Meaning |
 |---|---|
 | **Time left** (coral) | Claude is working |
@@ -30,6 +28,11 @@ It opens when you send a prompt and closes itself when Claude is idle.
 | **Stopped** | You interrupted it |
 | **Done** | Finished. The row stays for a minute |
 
+<p align="center">
+  <img width="340" src="docs/states.png" alt="The window with six sessions: working, in the background, waiting for you, stuck, stopped and done"><br>
+  <em>The screenshots show invented sessions.</em>
+</p>
+
 It also:
 
 - **Corrects Claude's estimates.** It records how long tasks really took and adjusts new estimates to match.
@@ -38,10 +41,6 @@ It also:
 - **Keeps the PC awake** while Claude works. The screens can still turn off.
 
 Click a row to open that session's terminal. Right-click to choose the monitor or quit.
-
-<br clear="right">
-
-*The screenshots show invented sessions.*
 
 ## Set it up
 
